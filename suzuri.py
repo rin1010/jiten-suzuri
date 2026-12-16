@@ -92,7 +92,7 @@ def fmt_full_date(dt: datetime.date) -> str:
 
 def build_project_context(ss: gspread.Spreadsheet) -> dict:
     s_master = ss.worksheet("設定・マスタ")
-    vals = s_master.get("B2:B20")
+    vals = s_master.get("B2:B21")
 
     def v(idx: int, default: str = "") -> str:
         return str(vals[idx][0]).strip() if idx < len(vals) and vals[idx] else default
@@ -122,6 +122,7 @@ def build_project_context(ss: gspread.Spreadsheet) -> dict:
         "ring_url": v(12, ""),
         "replay_url": v(13, ""),
         "debug_allowed": v(18, "FALSE").upper() == "TRUE",
+        "symbol": v(19, "▣") or "▣",
         "d_writers_join": fmt_md_w(d_date - datetime.timedelta(days=56)),
         "d_check": fmt_md_w(d_date - datetime.timedelta(days=49)),
         "d_script_end": fmt_md_w(d_date - datetime.timedelta(days=35)),
@@ -142,8 +143,54 @@ def pad_row(row: List[str], size: int) -> List[str]:
 
 
 # =============================================================================
-# Discord ユーティリティ
+# Discord チャンネルリンク変換 ＆ ユーティリティ
 # =============================================================================
+def linkify_discord_channels(
+    text: str,
+    guild: discord.Guild,
+    local_category: Optional[discord.CategoryChannel] = None,
+) -> str:
+    """テキスト内の `#チャンネル名` やフォーラム名を Discord のクリック可能な `<#ID>` リンクへ自動変換する"""
+    if not text:
+        return text
+
+    hash_targets: Dict[str, str] = {}
+    bare_targets: Dict[str, str] = {}
+
+    # 全体共通カテゴリーのチャンネル・フォーラムを収集
+    for cat in guild.categories:
+        if cat.name in (CAT_INFO, CAT_COMM, CAT_SUBMIT):
+            for ch in cat.channels:
+                hash_targets[ch.name] = ch.mention
+                if ch.name.startswith(("📋", "📖", "🎧", "📂")):
+                    bare_targets[ch.name] = ch.mention
+
+    # チームカテゴリー固有のチャンネルを収集（チーム内投稿時のみ）
+    if local_category:
+        for ch in local_category.channels:
+            hash_targets[ch.name] = ch.mention
+            if ch.name.startswith(("📋", "📖", "🎧", "📂")):
+                bare_targets[ch.name] = ch.mention
+            if isinstance(ch, discord.VoiceChannel) and ch.name == "読み合わせ":
+                bare_targets["🔊読み合わせ"] = ch.mention
+
+    # 1. `#チャンネル名` または #チャンネル名 を <#ID> へ置換（バッククォートも外す）
+    for name in sorted(hash_targets.keys(), key=len, reverse=True):
+        mention = hash_targets[name]
+        esc = re.escape(name)
+        text = re.sub(rf"`#{esc}`", mention, text)
+        text = re.sub(rf"(?<!<)#{esc}(?![ァ-ヶー一-龠々a-zA-Z0-9_・])", mention, text)
+
+    # 2. アイコン付きフォーラム名・VC名を <#ID> へ置換
+    for name in sorted(bare_targets.keys(), key=len, reverse=True):
+        mention = bare_targets[name]
+        esc = re.escape(name)
+        text = re.sub(rf"`{esc}`", mention, text)
+        text = re.sub(rf"(?<!<#){esc}", mention, text)
+
+    return text
+
+
 async def get_all_threads(forum: discord.ForumChannel) -> List[discord.Thread]:
     threads = {t.id: t for t in forum.threads}
     async for t in forum.archived_threads(limit=100):
@@ -182,6 +229,7 @@ async def ensure_text_channel(
     category: Optional[discord.CategoryChannel] = None,
     overwrites: Optional[dict] = None,
     initial_text: Optional[str] = None,
+    update_existing_initial: bool = False,
 ) -> discord.TextChannel:
     ch = discord.utils.get(guild.text_channels, name=name, category=category) if category else discord.utils.get(guild.text_channels, name=name)
     created = False
@@ -197,12 +245,18 @@ async def ensure_text_channel(
         await ch.edit(overwrites=overwrites)
 
     if initial_text:
-        has_msg = False
+        bot_first_msg = None
+        has_any_msg = False
         if not created:
-            async for _ in ch.history(limit=1):
-                has_msg = True
-        if not has_msg:
+            async for m in ch.history(limit=5, oldest_first=True):
+                has_any_msg = True
+                if m.author == guild.me:
+                    bot_first_msg = m
+                    break
+        if not has_any_msg:
             await ch.send(initial_text)
+        elif update_existing_initial and bot_first_msg and bot_first_msg.content != initial_text:
+            await bot_first_msg.edit(content=initial_text)
     return ch
 
 
@@ -226,7 +280,13 @@ async def ensure_forum_channel(
     return forum
 
 
-async def ensure_forum_thread(forum: discord.ForumChannel, title_prefix: str, full_title: str, content: str) -> discord.Thread:
+async def ensure_forum_thread(
+    forum: discord.ForumChannel,
+    title_prefix: str,
+    full_title: str,
+    content: str,
+    update_existing_initial: bool = False,
+) -> discord.Thread:
     all_threads = await get_all_threads(forum)
     for t in all_threads:
         if t.name == full_title or t.name.startswith(title_prefix):
@@ -234,6 +294,13 @@ async def ensure_forum_thread(forum: discord.ForumChannel, title_prefix: str, fu
                 await t.edit(archived=False)
             if t.name != full_title:
                 await t.edit(name=full_title)
+            if update_existing_initial:
+                try:
+                    starter = await t.fetch_message(t.id)
+                    if starter.author == forum.guild.me and starter.content != content:
+                        await starter.edit(content=content)
+                except Exception:
+                    pass
             return t
     res = await forum.create_thread(name=full_title, content=content)
     return res.thread
@@ -250,22 +317,23 @@ async def log_to_server(guild: discord.Guild, msg: str):
 
 
 # =============================================================================
-# 初期案内・個人部屋挨拶テキスト生成
+# 初期案内・個人部屋挨拶テキスト生成（▣記号 ＆ Discordリンク対応）
 # =============================================================================
-def build_static_texts(ctx: dict) -> Dict[str, str]:
+def build_static_texts(ctx: dict, guild: discord.Guild) -> Dict[str, str]:
     tl = ctx["title_label"]
-    return {
+    sym = ctx["symbol"]
+    raw_texts = {
         "全体お知らせ": (
-            f"# ⍟ 『{tl}』企画サーバーへようこそ！\n\n"
+            f"# {sym} 『{tl}』企画サーバーへようこそ！\n\n"
             f"ご参加いただきありがとうございます！主催のちょろりんです。\n"
             f"入室された方は、最初に以下の3ステップをお願いします。\n"
-            f"1. `#企画概要・ルール` と `#制作スケジュール` の確認（確認後リアクションをお願いします）\n"
-            f"2. `#入室` でのひとこと挨拶と、`{FORUM_ONBOARDING}` 内の**ご自身の役割スレッドへの返信提出**\n"
-            f"3. サーバー下部に自動作成されるあなた専用の「個人部屋」の確認\n\n"
+            f"1. #企画概要・ルール と #制作スケジュール の確認（確認後リアクションをお願いします）\n"
+            f"2. #入室 でのひとこと挨拶と、{FORUM_ONBOARDING} 内の**ご自身の役割スレッドへの4項目（正式名称・X ID・Spoon ID・アイコン）提出**\n"
+            f"3. 確認後にサーバー下部へ作成されるあなた専用の「個人部屋」の確認\n\n"
             f"また、大事な連絡を見逃さないよう、本サーバーの通知設定は「@mentionsのみ」にしておくことを推奨いたします。本番までどうぞよろしくお願いいたします！"
         ),
         "企画概要・ルール": (
-            f"# ⍟ 企画概要・ルール\n\n"
+            f"# {sym} 企画概要・ルール\n\n"
             f"## ■ 企画概要\n"
             f"「言葉の意味や語源を、物語で体感する」\n"
             f"ちょろりん先生（MC）と生徒役ゲストによる授業形式の生放送（約90分）の中で、全5問（5作品）のオリジナル声劇を上演し、言葉の本来の意味や由来を楽しく紐解いていく企画です。\n\n"
@@ -285,67 +353,77 @@ def build_static_texts(ctx: dict) -> Dict[str, str]:
             f"---\n\n"
             f"## ■ 音源共有・提出ルール\n"
             f"- **ファイル共有方法**：収録データ・仮組・完成音源の共有には**「ギガワタス」**を使用し、保持期間は**「60日」**に設定してください（パスワード不要）。\n"
-            f"- **提出先**：チーム内のやり取りは各チームの `📂収録・編集音源共有` を使用し、完成音源は `{FORUM_AUDIO}` 内の該当スレッドへご提出ください。提出後に主催側でラウドネス確認を行います。\n\n"
+            f"- **提出先**：チーム内のやり取りは各チームの「収録・編集音源共有」フォーラムを使用し、完成音源は {FORUM_AUDIO} 内の該当スレッドへご提出ください。提出後に主催側でラウドネス確認を行います。\n\n"
             f"---\n\n"
             f"## ■ 情報管理・注意事項\n"
             f"- **情報解禁前の口外禁止**：公式告知前のチーム編成、担当する題材ワード、作品内容などをSNSや配信等で口外しないようお願いします。\n"
-            f"- **サーバー内でのネタバレ配慮**：`#雑談ルーム` など全体が見えるチャンネルでは題材ワードや物語の核心に触れないようご配慮ください。\n"
+            f"- **サーバー内でのネタバレ配慮**：#雑談ルーム など全体が見えるチャンネルでは題材ワードや物語の核心に触れないようご配慮ください。\n"
             f"- **個別相談**：スケジュール上の懸念や体調不良など、困ったことがあれば早めに「個人部屋」にてご相談ください。"
         ),
         "制作スケジュール": (
-            f"# ⍟ 制作スケジュール\n\n"
-            f"台本と編成が決まったチームから順次チーム部屋を公開し、台本師さん主導で制作を進めていただきます。\n\n"
+            f"# {sym} 制作スケジュール\n\n"
+            f"台本と編成が決まったチームから順次チーム部屋を公開し、台本師さん主導で制作を進めていただきます。制作期間中は #全体お知らせ にて進捗を共有します。\n\n"
             f"## ■ {ctx['phase1_months']}：台本執筆・順次チーム公開\n"
             f"- **{ctx['d_writers_join']}**：全5名の台本師確定・個人部屋および専用ドキュメントでの執筆開始\n"
             f"- **{ctx['d_check']}**：題材ワード・構成・手配方針の確認\n"
             f"- **台本完成次第（順次）**：演者・編集師の合流・確定した組から順次チーム部屋を公開し制作開始\n"
-            f"- **{ctx['d_script_end']}**：**【最終締切】完成台本・作品情報の提出**（`{FORUM_SCRIPT}` の担当スレッドへ提出／全チーム部屋公開完了）\n\n"
+            f"- **{ctx['d_script_end']}**：**【最終締切】完成台本・作品情報の提出**（{FORUM_SCRIPT} の担当スレッドへ提出／全チーム部屋公開完了）\n\n"
             f"## ■ {ctx['phase2_months']}：収録・編集・完パケ提出\n"
             f"- **チーム部屋公開後〜**：台本師主導での顔合わせ・読み合わせ・音声収録・仮組確認\n"
-            f"- **{ctx['d_audio_end']}**：**【最終締切】完成音源の提出**（`{FORUM_AUDIO}` の担当スレッドへ提出）\n\n"
+            f"- **{ctx['d_audio_end']}**：**【最終締切】完成音源の提出**（{FORUM_AUDIO} の担当スレッドへ提出）\n\n"
             f"## ■ {ctx['event_month']}：情報解禁・本番生放送\n"
-            f"- **{ctx['d_flyer']}〜**：全体フライヤー公開・生徒役ゲスト紹介\n"
-            f"- **{ctx['d_ring']}**：アイコンリング配布・当日のタイムテーブル案内\n"
+            f"- **{ctx['d_flyer']}〜**：#背景・フライヤー 公開・生徒役ゲスト紹介\n"
+            f"- **{ctx['d_ring']}**：#アイコンリング 配布・#当日のタイムテーブル 案内\n"
             f"- **{ctx['d_event_short']} {ctx['event_time']}**：**『{tl}』本番生放送**\n"
-            f"  ※本番終了後、各チームカテゴリーに `#cast投稿コピペ用` が公開され、各自のアカウントでのCAST投稿が可能になります。"
+            f"  ※本番終了後、各チームカテゴリーに「cast投稿コピペ用」チャンネルが公開され、各自のアカウントでのCAST投稿が可能になります。"
         ),
-        "当日のタイムテーブル": f"# ⍟ 当日のタイムテーブル\n当日の詳細タイムテーブルは **{ctx['d_ring']}** 頃にこちらへ公開いたします。",
-        "背景・フライヤー": f"# ⍟ 背景・フライヤー\n公式告知フライヤーおよび配信背景は **{ctx['d_flyer']}** 以降にこちらへ共有いたします。",
-        "チーム編成一覧": "# ⍟ チーム編成一覧\nチームカテゴリーの順次公開に合わせてこちらを更新いたします。",
-        "アイコンリング": f"# ⍟ アイコンリング\n参加者用アイコンリング素材は **{ctx['d_ring']}** にこちらへ配布いたします。",
+        "当日のタイムテーブル": f"# {sym} 当日のタイムテーブル\n当日の詳細タイムテーブルは **{ctx['d_ring']}** 頃にこちらへ公開いたします。",
+        "背景・フライヤー": f"# {sym} 背景・フライヤー\n公式告知フライヤーおよび配信背景は **{ctx['d_flyer']}** 以降にこちらへ共有いたします。",
+        "チーム編成一覧": f"# {sym} チーム編成一覧\nチームカテゴリーの順次公開に合わせてこちらを更新いたします。",
+        "アイコンリング": f"# {sym} アイコンリング\n参加者用アイコンリング素材は **{ctx['d_ring']}** にこちらへ配布いたします。",
         "入室": (
-            f"# ⍟ 入室のご挨拶\n"
+            f"# {sym} 入室のご挨拶\n"
             f"サーバーへのご参加ありがとうございます！\n"
-            f"まずはひとことご挨拶のうえ、`{FORUM_ONBOARDING}` 内のご自身の役割スレッドにて基本情報とアイコン画像のご提出をお願いします（確認後、ロール付与と個人部屋のご案内をお送りします）。"
+            f"まずはひとことご挨拶のうえ、{FORUM_ONBOARDING} 内のご自身の役割スレッドにて**4項目（正式名称・X ID・Spoon ID・アイコン画像）**のご提出をお願いします（確認後、ロール付与と個人部屋のご案内をお送りします）。"
         ),
         "雑談ルーム": (
-            "# ⍟ 雑談ルーム\n"
-            "参加者のみなさんが自由に交流できる雑談チャンネルです！\n"
-            "（※生徒役ゲストの方も閲覧できるため、担当ワードや作品内容のネタバレのみご注意ください！）"
+            f"# {sym} 雑談ルーム\n"
+            f"参加者のみなさんが自由に交流できる雑談チャンネルです！\n"
+            f"（※生徒役ゲストの方も閲覧できるため、担当ワードや作品内容のネタバレのみご注意ください！）"
         ),
         "枠シェア・告知": (
-            "# ⍟ 枠シェア・告知\n"
-            "参加者のみなさんの個人Spoon配信（LIVE・CAST）や企画の宣伝スペースです！いつでも自由にURLを貼ってご活用ください。"
+            f"# {sym} 枠シェア・告知\n"
+            f"参加者のみなさんの個人Spoon配信（LIVE・CAST）や企画の宣伝スペースです！いつでも自由にURLを貼ってご活用ください。"
         ),
         "cast投稿報告": (
-            "# ⍟ CAST投稿報告\n"
-            "本番終了後、各チームカテゴリーに公開される `#cast投稿コピペ用` の案内を使ってSpoon CASTを投稿された際は、こちらのチャンネルにURLをご共有ください！主催のXでも拡散させていただきます。"
+            f"# {sym} CAST投稿報告\n"
+            f"本番終了後、各チームカテゴリーに公開される「cast投稿コピペ用」チャンネルの案内を使ってSpoon CASTを投稿された際は、こちらのチャンネルにURLをご共有ください！主催のXでも拡散させていただきます。"
         ),
     }
+    return {k: linkify_discord_channels(v, guild) for k, v in raw_texts.items()}
 
 
-def build_personal_greeting(role_name: str, person_name: str, ctx: dict, work_row: Optional[List[str]] = None) -> str:
+def build_personal_greeting(
+    role_name: str,
+    person_name: str,
+    ctx: dict,
+    guild: discord.Guild,
+    work_row: Optional[List[str]] = None,
+) -> str:
     tl = ctx["title_label"]
+    sym = ctx["symbol"]
     if role_name == ROLE_WRITER:
         if work_row:
             w = pad_row(work_row, 19)
             q_no = w[0]
             word = w[9].strip() or "（ご相談の上決定）"
             doc_url = w[12].strip() or "（準備でき次第共有いたします）"
-            return (
-                f"{person_name}さん、改めまして『{tl}』へのご参加ありがとうございます！\n"
+            script_th_id = w[16].strip()
+            script_link = f"<#{script_th_id}>" if script_th_id.isdigit() else FORUMS_LINK_PLACEHOLDER(guild, FORUM_SCRIPT)
+            raw = (
+                f"{sym} {person_name}さん、改めまして『{tl}』へのご参加ありがとうございます！\n"
                 f"こちらは{person_name}さん専用の個人部屋です。執筆や進行に関するご相談は、いつでもこちらにお送りください。\n\n"
-                f"さっそくですが、本作の執筆条件と専用ドキュメントをご案内いたします。\n\n"
+                f"さっそくですが、本作の執筆条件と専用ドキュメントをご案内いたします（基本的なルールは #企画概要・ルール もあわせてご確認ください）。\n\n"
                 f"■ 執筆条件・専用ドキュメント\n"
                 f"- 担当枠：【{q_no}問目】\n"
                 f"- 題材ワード：『{word}』\n"
@@ -353,50 +431,60 @@ def build_personal_greeting(role_name: str, person_name: str, ctx: dict, work_ro
                 f"- 作品尺目安：**4〜6分**（約1,200〜1,800文字）\n"
                 f"- 出演人数：2〜4名（兼ね役可）\n"
                 f"- 執筆用Googleドキュメント：{doc_url}\n"
-                f"（※ `{FORUM_SCRIPT}` フォーラム内の専用スレッドにも同じリンクを設置しております。完成後はそちらのスレッドへ作品情報をご返信ください）\n\n"
+                f"（※提出スレッド {script_link} にも同じリンクを設置しております。完成後はそちらのスレッドへ作品情報をご返信ください）\n\n"
                 f"■ 演者・編集師の手配と制作進行について\n"
                 f"本企画では、チーム部屋公開後の日程調整・読み合わせ・役柄や演出イメージの共有など、**台本師である{person_name}さん主導**でチーム制作を進めていただく形をとっております。\n"
                 f"つきましては、**{ctx['d_check']}** を目安に以下の手配ご希望をこちらのお部屋でお知らせください！\n"
                 f"- 演者・編集師の手配：（ご自身でお誘いしたい方がいる ／ 主催にお任せ ／ 一部のみ指定したい）\n\n"
                 f"台本と編成が固まり次第、順次チーム部屋を公開して制作スタートとなります（台本の最終締切は **{ctx['d_script_end']}** です）。どうぞよろしくお願いいたします！"
             )
-        return (
-            f"{person_name}さん、改めまして『{tl}』へのご参加ありがとうございます！\n"
-            f"こちらは{person_name}さん専用の個人部屋です。\n"
-            f"まもなく担当枠および執筆用の専用Googleドキュメントをこちらにご案内いたしますので、今しばらくお待ちください！"
+            return linkify_discord_channels(raw, guild)
+        raw = (
+            f"{sym} {person_name}さん、改めまして『{tl}』へのご参加ありがとうございます！\n"
+            f"こちらは{person_name}さん専用の個人部屋です。#企画概要・ルール と #制作スケジュール をご確認のうえ、担当枠および専用Googleドキュメントのご案内まで今しばらくお待ちください！"
         )
+        return linkify_discord_channels(raw, guild)
 
     if role_name == ROLE_ACTOR:
-        return (
-            f"{person_name}さん、改めまして『{tl}』へのご参加ありがとうございます！\n"
+        raw = (
+            f"{sym} {person_name}さん、改めまして『{tl}』へのご参加ありがとうございます！\n"
             f"こちらは{person_name}さん専用の個人部屋です。制作期間中のご質問や個別のご相談は、いつでもこちらにお送りください。\n\n"
             f"本企画では、台本と編成が確定したチームから順次「【〇問目】チームカテゴリー」を公開し、公開後は**各チームの台本師さん主導**で日程調整や読み合わせ・収録を進めてまいります。\n"
-            f"{person_name}さんの担当チームの準備が整い次第、ロール付与とともにチャンネルが表示されますので今しばらくお待ちください。\n\n"
+            f"#企画概要・ルール と #制作スケジュール をご確認いただきつつ、担当チームの公開まで今しばらくお待ちください。\n\n"
             f"本番当日まで、どうぞよろしくお願いいたします！"
         )
+        return linkify_discord_channels(raw, guild)
 
     if role_name == ROLE_EDITOR:
-        return (
-            f"{person_name}さん、改めまして『{tl}』へのご参加ありがとうございます！\n"
+        raw = (
+            f"{sym} {person_name}さん、改めまして『{tl}』へのご参加ありがとうございます！\n"
             f"こちらは{person_name}さん専用の個人部屋です。編集作業にあたっての確認事項やスケジュールのご相談は、いつでもこちらにお送りください。\n\n"
             f"本企画では、台本と編成が固まった組から順次「【〇問目】チームカテゴリー」を公開し、**各チームの台本師さん主導**で収録や演出イメージのすり合わせを進めてまいります。\n"
-            f"チーム部屋公開後、`📂収録・編集音源共有` にて収録データの受け取りや仮組の共有をお願いいたします（ギガワタス保持期間60日ルールで統一しております）。\n\n"
-            f"完成音源（4〜6分尺）の最終提出締切は **{ctx['d_audio_end']}** です。お力添えいただき本当に心強いです。どうぞよろしくお願いいたします！"
+            f"チーム部屋公開後はチーム内の「収録・編集音源共有」フォーラムにて素材受け取りと仮組共有を行っていただき、最終完成した音源は {FORUM_AUDIO} の担当スレッドへご提出をお願いいたします（ギガワタス保持期間60日ルール）。\n\n"
+            f"完成音源（4〜6分尺）の最終提出締切は **{ctx['d_audio_end']}** です。どうぞよろしくお願いいたします！"
         )
+        return linkify_discord_channels(raw, guild)
 
-    return (
-        f"{person_name}さん、改めまして『{tl}』生徒役ゲストのご快諾、本当にありがとうございます！\n"
+    raw = (
+        f"{sym} {person_name}さん、改めまして『{tl}』生徒役ゲストのご快諾、本当にありがとうございます！\n"
         f"こちらは{person_name}さん専用の個人部屋です。当日までのご連絡や打ち合わせ日程の調整は、すべてこちらで行わせていただきます。\n\n"
         f"当日の授業パートで「どんな言葉が題材なのか」「どんな物語なのか」を新鮮なリアクションで楽しんでいただけるよう、本サーバー内では各作品の台本や制作部屋が{person_name}さんからは見えない設定になっております。\n"
         f"{ctx['event_month']}に入りましたら、当日の大まかな進行流れの確認と、数分程度の事前音声チェックの日程をご相談させてください。\n\n"
         f"当日ご一緒できるのを楽しみにしております。どうぞよろしくお願いいたします！"
     )
+    return linkify_discord_channels(raw, guild)
+
+
+def FORUMS_LINK_PLACEHOLDER(guild: discord.Guild, forum_name: str) -> str:
+    f = discord.utils.get(guild.forums, name=forum_name)
+    return f.mention if f else forum_name
 
 
 # =============================================================================
-# モード1: setup_server
+# モード1: setup_server（2パス方式で全チャンネル作成後にリンク付き初期文を反映）
 # =============================================================================
 async def run_setup_server(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: dict):
+    sym = ctx["symbol"]
     default_role = guild.default_role
     perms = default_role.permissions
     if perms.mention_everyone:
@@ -423,26 +511,24 @@ async def run_setup_server(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: d
     await ensure_text_channel(
         guild, LOG_CHANNEL_NAME,
         overwrites={default_role: discord.PermissionOverwrite(view_channel=False), me: bot_ow},
-        initial_text="⍟ Bot『スズリ』（統一8タブ規格版）管理ログを初期化しました。"
+        initial_text=f"{sym} Bot『スズリ』管理ログを初期化しました。",
+        update_existing_initial=True,
     )
 
-    texts = build_static_texts(ctx)
+    info_names = ["全体お知らせ", "企画概要・ルール", "制作スケジュール", "当日のタイムテーブル", "背景・フライヤー", "チーム編成一覧", "アイコンリング"]
+    comm_names = ["入室", "雑談ルーム", "枠シェア・告知", "cast投稿報告"]
 
     info_ow = {
         default_role: discord.PermissionOverwrite(view_channel=True, send_messages=False, add_reactions=True, read_message_history=True),
         me: bot_ow,
     }
     cat_info = await ensure_category(guild, CAT_INFO, info_ow)
-    for ch_name in ["全体お知らせ", "企画概要・ルール", "制作スケジュール", "当日のタイムテーブル", "背景・フライヤー", "チーム編成一覧", "アイコンリング"]:
-        await ensure_text_channel(guild, ch_name, category=cat_info, initial_text=texts[ch_name])
 
     comm_ow = {
         default_role: discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, embed_links=True, read_message_history=True),
         me: bot_ow,
     }
     cat_comm = await ensure_category(guild, CAT_COMM, comm_ow)
-    for ch_name in ["入室", "雑談ルーム", "枠シェア・告知", "cast投稿報告"]:
-        await ensure_text_channel(guild, ch_name, category=cat_comm, initial_text=texts[ch_name])
 
     cat_sub = await ensure_category(guild, CAT_SUBMIT, {default_role: discord.PermissionOverwrite(view_channel=False), me: bot_ow})
     reply_only = discord.PermissionOverwrite(
@@ -455,36 +541,53 @@ async def run_setup_server(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: d
     )
     hidden = discord.PermissionOverwrite(view_channel=False)
 
+    # --- Pass 1: 先に全チャンネル＆全フォーラムを作成してIDを確定させる ---
+    for ch_name in info_names:
+        await ensure_text_channel(guild, ch_name, category=cat_info)
+    for ch_name in comm_names:
+        await ensure_text_channel(guild, ch_name, category=cat_comm)
+
     f_onboard = await ensure_forum_channel(
         guild, FORUM_ONBOARDING, cat_sub,
         overwrites={default_role: reply_only, me: bot_ow},
-        topic="ご自身の担当役割スレッドを開き、返信する形で正式名称・各ID・アイコン画像をご提出ください。"
+        topic="どの役割の方もご自身の担当スレッドを開き、返信で「正式名称・X ID・Spoon ID・アイコン画像」の4項目すべてをご提出ください。"
     )
-    onboard_body = (
-        "ご自身の担当スレッドであるこちらに返信する形で、以下の情報とアイコン画像をご提出ください！\n\n"
-        "- 正式名称（クレジット表記名）：\n"
-        "- Spoon ID（またはプロフィールURL）：\n"
-        "- X（旧Twitter）ID：\n"
-        "- アイコン画像：（頭や左右が見切れていない高画質画像を添付してください）"
-    )
-    for th_title, _ in ONBOARDING_THREADS:
-        await ensure_forum_thread(f_onboard, th_title, th_title, onboard_body)
-
     await ensure_forum_channel(
         guild, FORUM_SCRIPT, cat_sub,
         overwrites={default_role: hidden, r_guest: hidden, r_writer: reply_only, me: bot_ow},
         topic="各台本師専用スレッド内のGoogleドキュメントへ執筆し、完成後に同スレッドへ作品情報をご返信ください。"
     )
-
     f_audio = await ensure_forum_channel(
         guild, FORUM_AUDIO, cat_sub,
         overwrites={default_role: hidden, r_guest: hidden, r_writer: read_only, r_editor: reply_only, me: bot_ow},
         topic="各問スレッドに返信する形で、完成音源のギガワタスURL（保持期間60日）をご提出ください。"
     )
+
+    # --- Pass 2: 全チャンネルの `<#ID>` リンクを埋め込んだ初期テキストを送信（既存初期文も自動更新） ---
+    texts = build_static_texts(ctx, guild)
+    for ch_name in info_names:
+        await ensure_text_channel(guild, ch_name, category=cat_info, initial_text=texts[ch_name], update_existing_initial=True)
+    for ch_name in comm_names:
+        await ensure_text_channel(guild, ch_name, category=cat_comm, initial_text=texts[ch_name], update_existing_initial=True)
+
+    # 提出フォーラム①：全役割共通で4項目必須を明記
+    for th_title, role_label in ONBOARDING_THREADS:
+        onboard_body = (
+            f"{sym} 【{role_label}】の基本情報・アイコン提出スレッドです。\n"
+            f"どの役割の方も、こちらのスレッドに返信する形で**以下の4項目すべて（正式名称・X ID・Spoon ID・アイコン画像）**をご提出ください！\n\n"
+            f"▼ コピペ用提出テンプレート\n"
+            f"- 正式名称（クレジット表記名）：\n"
+            f"- X ID：\n"
+            f"- Spoon ID：\n"
+            f"（※あわせて頭や左右が見切れていない高画質な**アイコン画像を1枚添付**して送信してください）"
+        )
+        await ensure_forum_thread(f_onboard, th_title, th_title, onboard_body, update_existing_initial=True)
+
+    # 提出フォーラム③：完成音源提出スレッド
     for q in range(1, 6):
         t_name = f"【{q}問目】完成音源"
         audio_body = (
-            f"【{q}問目】の完成音源提出スレッドです。\n"
+            f"{sym} 【{q}問目】の完成音源提出スレッドです。\n"
             f"編集が完了しましたら、**{ctx['d_audio_end']}** までにこちらのスレッドへ以下の項目をご返信ください。\n\n"
             f"- 作品タイトル：\n"
             f"- 編集師名：\n"
@@ -492,22 +595,124 @@ async def run_setup_server(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: d
             f"- ギガワタスURL（※保持期間「60日」・パスワードなしでアップロードしてください）：\n"
             f"- 備考（音量感や演出上の申し送りがあれば）："
         )
-        await ensure_forum_thread(f_audio, f"【{q}問目】", t_name, audio_body)
+        await ensure_forum_thread(f_audio, f"【{q}問目】", t_name, audio_body, update_existing_initial=True)
 
-    await log_to_server(guild, "✅ `setup_server` 完了：固定15chおよび提出フォーラムの事前スレッドを構築しました。")
+    await log_to_server(guild, f"{sym} `setup_server` 完了：固定15ch（チャンネルリンク化＆`{sym}`デザイン）と提出スレッドを整備しました。")
 
 
 # =============================================================================
-# モード2: collect_onboarding（参加者名簿 A〜K列へ回収＆役割別Drive保存＆個人部屋開設）
+# モード2-A: collect_submissions（提出回収 → 参加者名簿へ確認チェックOFFで登録）
 # =============================================================================
 def parse_field(text: str, patterns: List[str]) -> str:
     for pat in patterns:
-        m = re.search(rf"(?:{pat})[^:\n：]*[：:]\s*(.+)", text)
+        m = re.search(rf"(?:{pat})[^:\n：]*[：:]\s*(.+)", text, flags=re.IGNORECASE)
         if m:
             return m.group(1).strip()
     return ""
 
 
+async def run_collect_submissions(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: dict):
+    sym = ctx["symbol"]
+    f_onboard = discord.utils.get(guild.forums, name=FORUM_ONBOARDING)
+    if not f_onboard:
+        raise RuntimeError(f"`{FORUM_ONBOARDING}` が見つかりません。")
+
+    s_roster = ss.worksheet("参加者名簿")
+    roster_rows = [pad_row(r, 11) for r in s_roster.get_all_values()]
+
+    processed_msg_ids = set()
+    for r in roster_rows[1:]:
+        if r[10].strip():
+            for mid in r[10].split(","):
+                processed_msg_ids.add(mid.strip())
+
+    by_formal_name: Dict[str, Tuple[int, List[str]]] = {}
+    used_rows = set()
+    for idx, r in enumerate(roster_rows[1:], start=2):
+        if r[2].strip():
+            by_formal_name[r[2].strip()] = (idx, r)
+            used_rows.add(idx)
+
+    def next_empty_row() -> int:
+        r_num = 2
+        while r_num in used_rows:
+            r_num += 1
+        used_rows.add(r_num)
+        return r_num
+
+    all_threads = await get_all_threads(f_onboard)
+    collected_count = 0
+
+    for th_title, role_name in ONBOARDING_THREADS:
+        thread = next((t for t in all_threads if t.name == th_title), None)
+        if not thread:
+            continue
+
+        async for msg in thread.history(limit=100, oldest_first=True):
+            if msg.id == thread.id or msg.author.bot or str(msg.id) in processed_msg_ids:
+                continue
+
+            formal_name = parse_field(msg.content, ["正式名称", "活動名", "お名前", "名前"])
+            if not formal_name:
+                first_line = msg.content.strip().splitlines()[0].strip() if msg.content.strip() else ""
+                formal_name = first_line if (first_line and len(first_line) <= 30) else msg.author.display_name
+
+            x_id = parse_field(msg.content, ["X ID", "X_ID", "X", "Twitter"])
+            spoon_id = parse_field(msg.content, ["Spoon ID", "Spoon_ID", "Spoon", "スプーン"])
+            att_url = msg.attachments[0].url if msg.attachments else ""
+
+            # 全4項目（正式名称・X ID・Spoon ID・アイコン画像）の不足チェック
+            is_complete = bool(formal_name and x_id and spoon_id and att_url)
+            initial_status = "確認待ち" if is_complete else "不足あり（要確認）"
+
+            if formal_name in by_formal_name:
+                row_idx, existing = by_formal_name[formal_name]
+                main_r = existing[0].strip()
+                sub_r = "" if existing[1].strip() == "なし" else existing[1].strip()
+                if role_name != main_r and role_name not in sub_r.split(","):
+                    new_sub = ",".join([x for x in [sub_r, role_name] if x])
+                    s_roster.update_cell(row_idx, 2, new_sub)
+                if spoon_id and not existing[3].strip():
+                    s_roster.update_cell(row_idx, 4, spoon_id)
+                if x_id and not existing[4].strip():
+                    s_roster.update_cell(row_idx, 5, x_id)
+                if att_url and not existing[8].strip():
+                    s_roster.update_cell(row_idx, 9, att_url)
+                # 兼任追加分も確認チェックを経てロール反映できるようステータス更新
+                s_roster.update_cell(row_idx, 7, False)
+                s_roster.update_cell(row_idx, 8, "兼任確認待ち")
+                merged_mids = f"{existing[10]},{msg.id}".strip(",")
+                s_roster.update_cell(row_idx, 11, merged_mids)
+                existing[10] = merged_mids
+            else:
+                target_row = next_empty_row()
+                new_row = [
+                    role_name, "なし", formal_name, spoon_id, x_id, str(msg.author.id),
+                    False, initial_status, att_url, "", str(msg.id)
+                ]
+                s_roster.update(
+                    range_name=f"A{target_row}:K{target_row}",
+                    values=[new_row],
+                    value_input_option="USER_ENTERED",
+                )
+                by_formal_name[formal_name] = (target_row, [str(x) for x in new_row])
+
+            processed_msg_ids.add(str(msg.id))
+            collected_count += 1
+            try:
+                await msg.add_reaction("📥")
+            except Exception:
+                pass
+
+    await log_to_server(
+        guild,
+        f"{sym} `collect_submissions` 完了：{collected_count} 件の提出を `参加者名簿` へ回収しました（確認チェックをONにして `onboard_verified` を実行すると個人部屋が作成されます）。"
+    )
+
+
+# =============================================================================
+# モード2-B: onboard_verified（確認チェック==TRUE の行のみ個人部屋＆ロール反映）
+# =============================================================================
 def upload_icon_via_gas(att_bytes: bytes, filename: str, content_type: str, role_name: str) -> str:
     gas_url = os.environ.get("GAS_WEBAPP_URL", "").strip()
     if not gas_url:
@@ -529,113 +734,120 @@ def upload_icon_via_gas(att_bytes: bytes, filename: str, content_type: str, role
     return ""
 
 
-async def run_collect_onboarding(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: dict):
-    f_onboard = discord.utils.get(guild.forums, name=FORUM_ONBOARDING)
-    if not f_onboard:
-        raise RuntimeError(f"`{FORUM_ONBOARDING}` が見つかりません。")
+async def find_submission_message(f_onboard: Optional[discord.ForumChannel], msg_id_str: str) -> Optional[discord.Message]:
+    if not f_onboard or not msg_id_str:
+        return None
+    last_id = msg_id_str.split(",")[-1].strip()
+    if not last_id.isdigit():
+        return None
+    target_id = int(last_id)
+    for th in await get_all_threads(f_onboard):
+        try:
+            return await th.fetch_message(target_id)
+        except Exception:
+            continue
+    return None
 
+
+async def run_onboard_verified(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: dict):
+    sym = ctx["symbol"]
+    f_onboard = discord.utils.get(guild.forums, name=FORUM_ONBOARDING)
     s_roster = ss.worksheet("参加者名簿")
     s_works = ss.worksheet("作品情報まとめ")
+
     roster_rows = [pad_row(r, 11) for r in s_roster.get_all_values()]
     work_rows = [pad_row(r, 19) for r in s_works.get_all_values()[1:6]]
+    onboarded_count = 0
 
-    processed_msg_ids = {r[10] for r in roster_rows[1:] if r[10]}
-    by_formal_name: Dict[str, Tuple[int, List[str]]] = {}
-    for idx, r in enumerate(roster_rows[1:], start=2):
-        if r[2].strip():
-            by_formal_name[r[2].strip()] = (idx, r)
-
-    all_threads = await get_all_threads(f_onboard)
-    new_count = 0
-
-    for th_title, role_name in ONBOARDING_THREADS:
-        thread = next((t for t in all_threads if t.name == th_title), None)
-        if not thread:
+    for row_idx, r in enumerate(roster_rows[1:], start=2):
+        formal_name = r[2].strip()
+        if not formal_name:
             continue
-        role_obj = await ensure_role(guild, role_name, hoist=True)
 
-        async for msg in thread.history(limit=100, oldest_first=True):
-            if msg.id == thread.id or msg.author.bot or str(msg.id) in processed_msg_ids:
-                continue
+        is_checked = r[6].strip().upper() == "TRUE"
+        bot_status = r[7].strip()
+        if not is_checked:
+            continue
+        if bot_status in ("挨拶送信済", "仮挨拶済", "保留"):
+            continue
 
-            formal_name = parse_field(msg.content, ["正式名称", "活動名", "お名前", "名前"])
-            if not formal_name:
-                first_line = msg.content.strip().splitlines()[0].strip() if msg.content.strip() else ""
-                formal_name = first_line if (first_line and len(first_line) <= 30) else msg.author.display_name
+        main_role = r[0].strip() or ROLE_ACTOR
+        sub_roles = [x.strip() for x in r[1].split(",") if x.strip() and x.strip() != "なし"]
+        discord_id_str = r[5].strip()
+        existing_icon = r[8].strip()
+        existing_room_id = r[9].strip()
+        msg_ids_str = r[10].strip()
 
-            spoon_id = parse_field(msg.content, ["Spoon", "スプーン"])
-            x_id = parse_field(msg.content, ["X", "Twitter"])
-
-            icon_url = ""
-            if msg.attachments:
-                att = msg.attachments[0]
-                att_bytes = await att.read()
-                safe_name = re.sub(r'[\\/:*?"<>|]', "_", f"{formal_name}_{att.filename}")
-                icon_url = upload_icon_via_gas(att_bytes, safe_name, att.content_type or "image/png", role_name) or att.url
-
-            member = guild.get_member(msg.author.id)
+        member = None
+        if discord_id_str.isdigit():
+            member = guild.get_member(int(discord_id_str))
             if member is None:
                 try:
-                    member = await guild.fetch_member(msg.author.id)
+                    member = await guild.fetch_member(int(discord_id_str))
                 except discord.NotFound:
                     member = None
-            if member:
-                try:
-                    await member.add_roles(role_obj)
-                except discord.Forbidden:
-                    pass
 
-            if formal_name in by_formal_name:
-                row_idx, existing = by_formal_name[formal_name]
-                main_r, sub_r = existing[0], existing[1]
-                if role_name != main_r and role_name not in sub_r:
-                    new_sub = f"{sub_r},{role_name}".strip(",")
-                    s_roster.update_cell(row_idx, 2, new_sub)
-                if icon_url and not existing[8]:
-                    s_roster.update_cell(row_idx, 9, icon_url)
-            else:
-                cat_name = PERSONAL_CAT_MAP[role_name]
-                cat_ow = {
-                    guild.default_role: discord.PermissionOverwrite(view_channel=False),
-                    guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, read_message_history=True),
-                }
-                p_cat = await ensure_category(guild, cat_name, cat_ow)
-
-                ch_slug = re.sub(r"\s+", "-", formal_name.lower())[:90] or f"room-{msg.author.id}"
-                room_ow = dict(cat_ow)
+        # メイン役割＋兼任役割すべてのロールを付与
+        for r_name in [main_role] + sub_roles:
+            if r_name in PERSONAL_CAT_MAP:
+                role_obj = await ensure_role(guild, r_name, hoist=True)
                 if member:
-                    room_ow[member] = discord.PermissionOverwrite(
-                        view_channel=True, send_messages=True, attach_files=True, embed_links=True, read_message_history=True
-                    )
-                p_ch = await ensure_text_channel(guild, ch_slug, category=p_cat, overwrites=room_ow)
+                    try:
+                        await member.add_roles(role_obj)
+                    except discord.Forbidden:
+                        pass
 
-                writer_work = next((w for w in work_rows if w[2].strip() == formal_name), None)
-                greeting = build_personal_greeting(role_name, formal_name, ctx, writer_work)
-                mention_head = f"{member.mention}\n" if member else ""
-                await p_ch.send(mention_head + greeting)
-
-                bot_status = "挨拶送信済" if (role_name != ROLE_WRITER or (writer_work and writer_work[12].strip())) else "仮挨拶済"
-                new_row = [
-                    role_name, "", formal_name, spoon_id, x_id, str(msg.author.id),
-                    "TRUE", bot_status, icon_url, str(p_ch.id), str(msg.id)
-                ]
-                s_roster.append_row(new_row, value_input_option="USER_ENTERED")
-                by_formal_name[formal_name] = (len(roster_rows) + new_count + 1, new_row)
-                new_count += 1
-
-            processed_msg_ids.add(str(msg.id))
+        # 元投稿からアイコン取得＆Drive保存、✅リアクション付与
+        src_msg = await find_submission_message(f_onboard, msg_ids_str)
+        if src_msg:
+            if src_msg.attachments and "drive.google.com" not in existing_icon:
+                att = src_msg.attachments[0]
+                att_bytes = await att.read()
+                safe_name = re.sub(r'[\\/:*?"<>|]', "_", f"{formal_name}_{att.filename}")
+                drive_url = upload_icon_via_gas(att_bytes, safe_name, att.content_type or "image/png", main_role)
+                if drive_url:
+                    s_roster.update_cell(row_idx, 9, drive_url)
             try:
-                await msg.add_reaction("✅")
+                await src_msg.add_reaction("✅")
             except Exception:
                 pass
 
-    await log_to_server(guild, f"✅ `collect_onboarding` 完了：新規個人部屋 {new_count} 件を開設し、`参加者名簿` を更新しました。")
+        # 個人部屋が未作成の場合のみ新規作成＆初回挨拶を送信（兼任時は既存1部屋を維持）
+        p_ch = guild.get_channel(int(existing_room_id)) if existing_room_id.isdigit() else None
+        writer_work = next((w for w in work_rows if w[2].strip() == formal_name), None)
+
+        if p_ch is None:
+            cat_name = PERSONAL_CAT_MAP.get(main_role, PERSONAL_CAT_MAP[ROLE_ACTOR])
+            cat_ow = {
+                guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, read_message_history=True),
+            }
+            p_cat = await ensure_category(guild, cat_name, cat_ow)
+
+            ch_slug = re.sub(r"\s+", "-", formal_name.lower())[:90] or f"room-{row_idx}"
+            room_ow = dict(cat_ow)
+            if member:
+                room_ow[member] = discord.PermissionOverwrite(
+                    view_channel=True, send_messages=True, attach_files=True, embed_links=True, read_message_history=True
+                )
+            p_ch = await ensure_text_channel(guild, ch_slug, category=p_cat, overwrites=room_ow)
+            greeting = build_personal_greeting(main_role, formal_name, ctx, guild, writer_work)
+            mention_head = f"{member.mention}\n" if member else ""
+            await p_ch.send(mention_head + greeting)
+            s_roster.update_cell(row_idx, 10, str(p_ch.id))
+
+        new_status = "挨拶送信済" if (main_role != ROLE_WRITER or (writer_work and writer_work[12].strip())) else "仮挨拶済"
+        s_roster.update_cell(row_idx, 8, new_status)
+        onboarded_count += 1
+
+    await log_to_server(guild, f"{sym} `onboard_verified` 完了：確認チェック済メンバー {onboarded_count} 名のロール・個人部屋を反映しました。")
 
 
 # =============================================================================
 # モード3: setup_script_threads（台本師別スレッド作成＆専用Docs案内）
 # =============================================================================
 async def run_setup_script_threads(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: dict):
+    sym = ctx["symbol"]
     f_script = discord.utils.get(guild.forums, name=FORUM_SCRIPT)
     if not f_script:
         raise RuntimeError(f"`{FORUM_SCRIPT}` が見つかりません。")
@@ -658,8 +870,8 @@ async def run_setup_script_threads(guild: discord.Guild, ss: gspread.Spreadsheet
 
         title_prefix = f"【{q_no}問目】"
         full_title = f"【{q_no}問目】台本（{writer_name}）"
-        body = (
-            f"{writer_name}さん専用の台本執筆・提出スレッドです。\n"
+        raw_body = (
+            f"{sym} {writer_name}さん専用の台本執筆・提出スレッドです（執筆ルールは #企画概要・ルール をご参照ください）。\n"
             f"台本は以下の専用Googleドキュメントへ直接ご執筆ください！\n\n"
             f"▼ 執筆用Googleドキュメント\n"
             f"{doc_url or '（※主催よりリンク設置後にお知らせします）'}\n\n"
@@ -670,27 +882,30 @@ async def run_setup_script_threads(guild: discord.Guild, ss: gspread.Spreadsheet
             f"- 登場人物一覧（役名・人数・性別目安・簡単な役柄）：\n"
             f"- 演者・編集師への申し送り（もしあれば）："
         )
-        thread = await ensure_forum_thread(f_script, title_prefix, full_title, body)
-        s_works.update_cell(row_num, 17, str(thread.id))  # Q列: 台本スレッドID
+        body = linkify_discord_channels(raw_body, guild)
+        thread = await ensure_forum_thread(f_script, title_prefix, full_title, body, update_existing_initial=True)
+        w[16] = str(thread.id)
+        s_works.update_cell(row_num, 17, str(thread.id))
         if doc_url:
-            s_prog.update_cell(row_num, 8, "共有済")       # H列: 専用Docs共有
+            s_prog.update_cell(row_num, 8, "共有済")
         count += 1
 
-        # 個人部屋が「仮挨拶済」の台本師に正式な執筆条件＆専用Docsを送信
+        # 個人部屋が「仮挨拶済」の台本師にスレッド直リンク＆専用Docs入りの執筆条件を送信
         for r_idx, r_data in enumerate(roster[1:], start=2):
             if r_data[2].strip() == writer_name and r_data[7] == "仮挨拶済" and doc_url:
                 p_ch = guild.get_channel(int(r_data[9])) if r_data[9].isdigit() else None
                 if p_ch:
-                    await p_ch.send(build_personal_greeting(ROLE_WRITER, writer_name, ctx, w))
+                    await p_ch.send(build_personal_greeting(ROLE_WRITER, writer_name, ctx, guild, w))
                     s_roster.update_cell(r_idx, 8, "挨拶送信済")
 
-    await log_to_server(guild, f"✅ `setup_script_threads` 完了：{count} 問分の台本提出スレッドを設置しました。")
+    await log_to_server(guild, f"{sym} `setup_script_threads` 完了：{count} 問分の台本提出スレッドを設置しました。")
 
 
 # =============================================================================
 # モード4: sync_submissions（作品情報まとめ ＆ チーム進行表 への提出同期）
 # =============================================================================
 async def run_sync_submissions(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: dict):
+    sym = ctx["symbol"]
     s_works = ss.worksheet("作品情報まとめ")
     s_prog = ss.worksheet("チーム進行表")
     work_rows = [pad_row(r, 19) for r in s_works.get_all_values()[1:6]]
@@ -718,18 +933,18 @@ async def run_sync_submissions(guild: discord.Guild, ss: gspread.Spreadsheet, ct
 
                 if title or "タイトル" in msg.content or prog_rows[i][8] != "提出済":
                     if title:
-                        s_works.update_cell(row_num, 9, title)   # I列: 作品タイトル
+                        s_works.update_cell(row_num, 9, title)
                     if word:
-                        s_works.update_cell(row_num, 10, word)   # J列: 題材ワード
+                        s_works.update_cell(row_num, 10, word)
                     if dur:
-                        m_num = re.search(r"(\d+)", dur)
+                        m_num = re.search(r"(\d+(?:\.\d+)?)", dur)
                         s_works.update_cell(row_num, 11, m_num.group(1) if m_num else dur)
                     if chars:
-                        s_works.update_cell(row_num, 12, chars)  # L列: 登場人物・執筆メモ
+                        s_works.update_cell(row_num, 12, chars)
 
-                    s_prog.update_cell(row_num, 7, "確定済")      # G列: ワード確定
+                    s_prog.update_cell(row_num, 7, "確定済")
                     if prog_rows[i][8] != "提出済":
-                        s_prog.update_cell(row_num, 9, "提出済")  # I列: 台本完成
+                        s_prog.update_cell(row_num, 9, "提出済")
                         script_updates += 1
                     try:
                         await msg.add_reaction("✅")
@@ -752,11 +967,11 @@ async def run_sync_submissions(guild: discord.Guild, ss: gspread.Spreadsheet, ct
                 url_m = re.search(r"(https?://\S+)", msg.content)
                 dur = parse_field(msg.content, ["再生時間", "尺", "時間"])
                 if url_m:
-                    s_works.update_cell(row_num, 14, url_m.group(1))  # N列: 完成音源URL
+                    s_works.update_cell(row_num, 14, url_m.group(1))
                     if dur:
-                        s_works.update_cell(row_num, 15, dur)         # O列: 再生時間
+                        s_works.update_cell(row_num, 15, dur)
                     if prog_rows[i][13] != "完パケ済":
-                        s_prog.update_cell(row_num, 14, "完パケ済")    # N列: 完成音源提出
+                        s_prog.update_cell(row_num, 14, "完パケ済")
                         audio_updates += 1
                     try:
                         await msg.add_reaction("✅")
@@ -764,17 +979,17 @@ async def run_sync_submissions(guild: discord.Guild, ss: gspread.Spreadsheet, ct
                         pass
                     break
 
-    await log_to_server(guild, f"✅ `sync_submissions` 完了：台本提出 {script_updates} 件 ／ 完成音源 {audio_updates} 件を `チーム進行表` と `作品情報まとめ` に反映しました。")
+    await log_to_server(guild, f"{sym} `sync_submissions` 完了：台本提出 {script_updates} 件 ／ 完成音源 {audio_updates} 件を同期しました。")
 
 
 # =============================================================================
-# モード5: setup_team_room（チームカテゴリー順次公開）
+# モード5: setup_team_room（チームカテゴリー順次公開・チャンネルリンク完備）
 # =============================================================================
 async def update_team_roster_channel(guild: discord.Guild, work_rows: List[List[str]], prog_rows: List[List[str]], ctx: dict):
     ch = discord.utils.get(guild.text_channels, name="チーム編成一覧")
     if not ch:
         return
-    lines = [f"# ⍟ 『{ctx['title_label']}』チーム編成一覧\n"]
+    lines = [f"# {ctx['symbol']} 『{ctx['title_label']}』チーム編成一覧\n"]
     for i, w in enumerate(work_rows):
         q_no = w[0] or str(i + 1)
         pub = prog_rows[i][9] if i < len(prog_rows) else "未公開"
@@ -799,6 +1014,7 @@ async def update_team_roster_channel(guild: discord.Guild, work_rows: List[List[
 
 
 async def run_setup_team_room(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: dict, target_q: str):
+    sym = ctx["symbol"]
     s_roster = ss.worksheet("参加者名簿")
     s_works = ss.worksheet("作品情報まとめ")
     s_prog = ss.worksheet("チーム進行表")
@@ -812,6 +1028,8 @@ async def run_setup_team_room(guild: discord.Guild, ss: gspread.Spreadsheet, ctx
     prog_rows = [pad_row(r, 17) for r in s_prog.get_all_values()[1:6]]
 
     r_guest = await ensure_role(guild, ROLE_GUEST, hoist=True)
+    f_audio = discord.utils.get(guild.forums, name=FORUM_AUDIO)
+    audio_threads = await get_all_threads(f_audio) if f_audio else []
     published_now = []
 
     for i, w in enumerate(work_rows):
@@ -886,50 +1104,13 @@ async def run_setup_team_room(guild: discord.Guild, ss: gspread.Spreadsheet, ctx
                 except Exception:
                     pass
 
-        actor_names_str = " ／ ".join(actor_names) or "（未定）"
-        writer_mention = f"<@{writer_id}>" if writer_id else f"**{writer_name}**"
-        actor_mentions = " ".join([f"<@{aid}>" for aid in actor_ids if aid]) or actor_names_str
-        editor_mention = f"<@{editor_id}>" if editor_id else (editor_name or "（未定）")
-
-        script_msg = (
-            f"{team_role.mention}\n"
-            f"【{q_no}問目】『{title or '（タイトル未定）'}』のチーム部屋を公開しました！\n"
-            f"本作の台本および作品情報は以下の通りです。\n\n"
-            f"- **作品タイトル**：{title or '（未定）'}\n"
-            f"- **台本師**：{writer_name}\n"
-            f"- **演者**：{actor_names_str}\n"
-            f"- **編集師**：{editor_name or '（未定）'}\n"
-            f"- **想定上演尺**：約{est_min}分\n"
-            f"- **台本Googleドキュメント**：{doc_url or '（後ほど共有）'}\n\n"
-            f"（※題材ワードおよび作品内容は、公式の情報解禁および本番上演まで外部へ口外しないようお願いいたします）"
-        )
-        await ensure_text_channel(guild, "台本置き場", category=t_cat, initial_text=script_msg)
-
-        meet_msg = (
-            f"{team_role.mention}\n"
-            f"こちらは【{q_no}問目】チームの打ち合わせチャンネルです！\n"
-            f"本企画では、**台本師の {writer_mention} さん主導**でチームの制作進行（読み合わせの日程調整、役柄・演出イメージの共有、収録スケジュールの目安決めなど）を進めていただきます。\n\n"
-            f"まずはメンバー全員の簡単な自己紹介からスタートし、{writer_mention} さんの案内に沿ってスケジュール調整を進めてください！\n\n"
-            f"完成音源（4〜6分目安）の最終提出締切は **{ctx['d_audio_end']}** です。素敵な作品になるよう、楽しく進めていきましょう！"
-        )
-        await ensure_text_channel(guild, "打ち合わせ", category=t_cat, initial_text=meet_msg)
-
+        # 先にチーム内チャンネル一式を作成してIDを確定
+        ch_script = await ensure_text_channel(guild, "台本置き場", category=t_cat)
+        ch_meet = await ensure_text_channel(guild, "打ち合わせ", category=t_cat)
         f_share = await ensure_forum_channel(
             guild, "📂収録・編集音源共有", t_cat, overwrites=team_ow,
             topic="収録データの提出および仮組・リテイク音源の共有フォーラム（ギガワタス保持期間60日）"
         )
-        share_msg = (
-            f"演者：{actor_mentions}\n"
-            f"編集師：{editor_mention}\n\n"
-            f"収録データの提出および仮組・リテイク音源の共有はこちらのフォーラムで行ってください！\n\n"
-            f"■ ファイル共有ルール\n"
-            f"- アップロード先は**「ギガワタス」**を使用し、保持期間は**「60日」**に設定してください（パスワード不要）。\n"
-            f"- ファイル名は編集師さんが判別しやすいよう `【{q_no}問目】役名_演者名.wav`（または `.mp3`）の形式で統一をお願いします。\n"
-            f"- 音源や仮組をアップロードした際は、確認してほしい相手（台本師・演者・編集師）へメンションを付けて投稿してください。\n"
-            f"- 最終完成した音源は、編集師さんより提出専用スペースの `{FORUM_AUDIO}` 内「【{q_no}問目】完成音源」スレッドへご提出をお願いします（最終締切：**{ctx['d_audio_end']}**）。"
-        )
-        await ensure_forum_thread(f_share, "収録・仮組共有", "収録・仮組共有スレッド", share_msg)
-
         cast_ow = {
             guild.default_role: discord.PermissionOverwrite(view_channel=False),
             r_guest: discord.PermissionOverwrite(view_channel=False),
@@ -937,25 +1118,71 @@ async def run_setup_team_room(guild: discord.Guild, ss: gspread.Spreadsheet, ctx
             guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True, attach_files=True),
         }
         cast_ch = await ensure_text_channel(guild, "cast投稿コピペ用", category=t_cat, overwrites=cast_ow)
+        vc = discord.utils.get(t_cat.voice_channels, name="読み合わせ")
+        if vc is None:
+            vc = await guild.create_voice_channel(name="読み合わせ", category=t_cat)
 
-        if discord.utils.get(t_cat.voice_channels, name="読み合わせ") is None:
-            await guild.create_voice_channel(name="読み合わせ", category=t_cat)
+        actor_names_str = " ／ ".join(actor_names) or "（未定）"
+        writer_mention = f"<@{writer_id}>" if writer_id else f"**{writer_name}**"
+        actor_mentions = " ".join([f"<@{aid}>" for aid in actor_ids if aid]) or actor_names_str
+        editor_mention = f"<@{editor_id}>" if editor_id else (editor_name or "（未定）")
 
-        s_prog.update_cell(row_num, 10, "公開済")               # J列: 部屋公開
-        s_works.update_cell(row_num, 18, str(t_cat.id))        # R列: チームカテゴリーID
-        s_works.update_cell(row_num, 19, str(cast_ch.id))      # S列: CASTコピペCH_ID
+        audio_th = next((t for t in audio_threads if t.name.startswith(f"【{q_no}問目】")), None)
+        audio_submit_link = audio_th.mention if audio_th else (f_audio.mention if f_audio else FORUM_AUDIO)
+
+        script_msg = linkify_discord_channels(
+            f"{team_role.mention}\n"
+            f"{sym} 【{q_no}問目】『{title or '（タイトル未定）'}』のチーム部屋を公開しました！\n"
+            f"本作の台本および作品情報は以下の通りです（基本ルールは #企画概要・ルール をご参照ください）。\n\n"
+            f"- **作品タイトル**：{title or '（未定）'}\n"
+            f"- **台本師**：{writer_name}\n"
+            f"- **演者**：{actor_names_str}\n"
+            f"- **編集師**：{editor_name or '（未定）'}\n"
+            f"- **想定上演尺**：約{est_min}分\n"
+            f"- **台本Googleドキュメント**：{doc_url or '（後ほど共有）'}\n\n"
+            f"（※題材ワードおよび作品内容は、公式の情報解禁および本番上演まで外部へ口外しないようお願いいたします）",
+            guild, local_category=t_cat
+        )
+        await ensure_text_channel(guild, "台本置き場", category=t_cat, initial_text=script_msg)
+
+        meet_msg = linkify_discord_channels(
+            f"{team_role.mention}\n"
+            f"{sym} こちらは【{q_no}問目】チームの打ち合わせチャンネルです！\n"
+            f"本企画では、**台本師の {writer_mention} さん主導**でチームの制作進行（{vc.mention} での読み合わせ日程調整、{ch_script.mention} の役柄・演出イメージ共有、{f_share.mention} への収録スケジュール目安決めなど）を進めていただきます。\n\n"
+            f"まずはメンバー全員の簡単な自己紹介からスタートし、{writer_mention} さんの案内に沿ってスケジュール調整を進めてください！\n\n"
+            f"完成音源（4〜6分目安）の最終提出締切は **{ctx['d_audio_end']}** です。素敵な作品になるよう、楽しく進めていきましょう！",
+            guild, local_category=t_cat
+        )
+        await ensure_text_channel(guild, "打ち合わせ", category=t_cat, initial_text=meet_msg)
+
+        share_msg = linkify_discord_channels(
+            f"演者：{actor_mentions}\n"
+            f"編集師：{editor_mention}\n\n"
+            f"{sym} 収録データの提出および仮組・リテイク音源の共有はこちらのフォーラムで行ってください！\n\n"
+            f"■ ファイル共有ルール\n"
+            f"- アップロード先は**「ギガワタス」**を使用し、保持期間は**「60日」**に設定してください（パスワード不要）。\n"
+            f"- ファイル名は編集師さんが判別しやすいよう `【{q_no}問目】役名_演者名.wav`（または `.mp3`）の形式で統一をお願いします。\n"
+            f"- 音源や仮組をアップロードした際は、確認してほしい相手（台本師・演者・編集師）へメンションを付けて投稿してください。\n"
+            f"- 最終完成した音源は、編集師さんより提出スレッド {audio_submit_link} へご提出をお願いします（最終締切：**{ctx['d_audio_end']}**）。",
+            guild, local_category=t_cat
+        )
+        await ensure_forum_thread(f_share, "収録・仮組共有", "収録・仮組共有スレッド", share_msg)
+
+        s_prog.update_cell(row_num, 10, "公開済")
+        s_works.update_cell(row_num, 18, str(t_cat.id))
+        s_works.update_cell(row_num, 19, str(cast_ch.id))
         prog_rows[i][9] = "公開済"
         published_now.append(f"【{q_no}問目】")
 
     await update_team_roster_channel(guild, work_rows, prog_rows, ctx)
     summary = "、".join(published_now) if published_now else "該当なし（条件未達または公開済）"
-    await log_to_server(guild, f"✅ `setup_team_room` (target={target_q}) 完了：公開チーム → {summary}")
+    await log_to_server(guild, f"{sym} `setup_team_room` (target={target_q}) 完了：公開チーム → {summary}")
 
 
 # =============================================================================
-# モード6 & 7: post_announcement / post_progress
+# モード6 & 7: post_announcement / post_progress（チャンネル自動リンク化対応）
 # =============================================================================
-async def run_post_announcement(guild: discord.Guild, ss: gspread.Spreadsheet, ann_id: str):
+async def run_post_announcement(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: dict, ann_id: str):
     s_text = ss.worksheet("定期文・X告知")
     rows = s_text.get_all_values()[1:]
     body = next((r[4] for r in rows if len(r) > 4 and r[0].strip().upper() == ann_id.strip().upper()), "")
@@ -965,11 +1192,14 @@ async def run_post_announcement(guild: discord.Guild, ss: gspread.Spreadsheet, a
     ch = discord.utils.get(guild.text_channels, name="全体お知らせ")
     if not ch:
         raise RuntimeError("`#全体お知らせ` チャンネルが見つかりません。")
-    await ch.send(body)
-    await log_to_server(guild, f"✅ `post_announcement` 完了：`{ann_id}` を `#全体お知らせ` へ送信しました。")
+
+    linked_body = linkify_discord_channels(body, guild)
+    await ch.send(linked_body)
+    await log_to_server(guild, f"{ctx['symbol']} `post_announcement` 完了：`{ann_id}` を {ch.mention} へ送信しました。")
 
 
 async def run_post_progress(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: dict):
+    sym = ctx["symbol"]
     s_prog = ss.worksheet("チーム進行表")
     p_rows = [pad_row(r, 17) for r in s_prog.get_all_values()[1:6]]
     scripts_done = sum(1 for r in p_rows if r[8] == "提出済")
@@ -985,17 +1215,17 @@ async def run_post_progress(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: 
     else:
         step, bar, label = 1, "[■□□□□]", "台本執筆＆順次チーム公開フェーズ"
 
-    msg = (
-        f"## ⍟ 『{ctx['title_label']}』現在の制作進捗\n"
+    raw_msg = (
+        f"## {sym} 『{ctx['title_label']}』現在の制作進捗\n"
         f"**{bar} Step {step}/5：{label}**\n"
-        f"- 完成台本提出：{scripts_done} / 5 問（最終締切：{ctx['d_script_end']}）\n"
-        f"- チーム部屋公開：{teams_pub} / 5 問\n"
-        f"- 完成音源提出：{audios_done} / 5 問（最終締切：{ctx['d_audio_end']}）"
+        f"- 完成台本提出（{FORUM_SCRIPT}）：{scripts_done} / 5 問（最終締切：{ctx['d_script_end']}）\n"
+        f"- チーム部屋公開（#チーム編成一覧）：{teams_pub} / 5 問\n"
+        f"- 完成音源提出（{FORUM_AUDIO}）：{audios_done} / 5 問（最終締切：{ctx['d_audio_end']}）"
     )
     ch = discord.utils.get(guild.text_channels, name="全体お知らせ")
     if ch:
-        await ch.send(msg)
-    await log_to_server(guild, f"✅ `post_progress` 完了：Step {step}/5 進捗バーを投稿しました。")
+        await ch.send(linkify_discord_channels(raw_msg, guild))
+    await log_to_server(guild, f"{sym} `post_progress` 完了：Step {step}/5 進捗バーを投稿しました。")
 
 
 # =============================================================================
@@ -1036,6 +1266,7 @@ def download_thumbnail(url_or_id: str, creds: Credentials) -> Optional[Tuple[byt
 async def run_distribute_cast_guide(
     guild: discord.Guild, ss: gspread.Spreadsheet, creds: Credentials, ctx: dict, target_q: str
 ):
+    sym = ctx["symbol"]
     s_works = ss.worksheet("作品情報まとめ")
     s_prog = ss.worksheet("チーム進行表")
     work_rows = [pad_row(r, 19) for r in s_works.get_all_values()[1:6]]
@@ -1109,14 +1340,14 @@ async def run_distribute_cast_guide(
             img_bytes, fname = thumb_data
             await cast_ch.send(file=discord.File(io.BytesIO(img_bytes), filename=fname))
 
-        s_prog.update_cell(row_num, 16, "解禁済")  # P列: CAST解禁
+        s_prog.update_cell(row_num, 16, "解禁済")
         sent_teams.append(f"【{q_no}問目】")
 
-    await log_to_server(guild, f"✅ `distribute_cast_guide` 完了：解禁＆10通分割送信 → {'、'.join(sent_teams) or '対象なし'}")
+    await log_to_server(guild, f"{sym} `distribute_cast_guide` 完了：解禁＆10通分割送信 → {'、'.join(sent_teams) or '対象なし'}")
 
 
 # =============================================================================
-# モード9: cleanup_debug（デバッグ専用リセット）
+# モード9: cleanup_debug（チェックボックス入力規則を壊さずにデータのみ初期化）
 # =============================================================================
 async def run_cleanup_debug(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: dict, scope: str):
     if not ctx["debug_allowed"]:
@@ -1141,20 +1372,22 @@ async def run_cleanup_debug(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: 
                 except discord.Forbidden:
                     pass
 
+    # G列のチェックボックスを消さずに FALSE に戻し、左右のデータ列のみクリア
     s_roster = ss.worksheet("参加者名簿")
-    if len(s_roster.get_all_values()) > 1:
-        s_roster.batch_clear(["A2:K100"])
+    s_roster.batch_clear(["A2:F50", "H2:K50"])
+    s_roster.update(range_name="G2:G50", values=[[False]] * 49, value_input_option="USER_ENTERED")
 
     s_prog = ss.worksheet("チーム進行表")
-    for r in range(2, 7):
-        s_prog.update(f"I{r}:P{r}", [["未提出", "未公開", "未実施", "未提出", "未確認", "未提出", "未確認", "未解禁"]])
+    s_prog.update(
+        range_name="I2:P6",
+        values=[["未着手", "未公開", "未実施", "未提出", "未着手", "未提出", "未確認", "未解禁"]] * 5,
+        value_input_option="USER_ENTERED",
+    )
 
     s_works = ss.worksheet("作品情報まとめ")
-    for r in range(2, 7):
-        s_works.update(f"N{r}:O{r}", [["", ""]])
-        s_works.update(f"Q{r}:S{r}", [["", "", ""]])
+    s_works.batch_clear(["N2:O6", "Q2:S6"])
 
-    await log_to_server(guild, f"🧪 `cleanup_debug` ({scope}) 完了：{deleted_ch} チャンネル削除、`参加者名簿` と `チーム進行表` のステータスを初期化しました。")
+    await log_to_server(guild, f"🧪 `cleanup_debug` ({scope}) 完了：{deleted_ch} ch削除、チェックボックスを維持したまま名簿と進行表を初期化しました。")
 
 
 # =============================================================================
@@ -1199,8 +1432,10 @@ def main():
 
             if action == "setup_server":
                 await run_setup_server(guild, ss, ctx)
-            elif action == "collect_onboarding":
-                await run_collect_onboarding(guild, ss, ctx)
+            elif action in ("collect_submissions", "collect_onboarding"):
+                await run_collect_submissions(guild, ss, ctx)
+            elif action == "onboard_verified":
+                await run_onboard_verified(guild, ss, ctx)
             elif action == "setup_script_threads":
                 await run_setup_script_threads(guild, ss, ctx)
             elif action == "sync_submissions":
@@ -1208,7 +1443,7 @@ def main():
             elif action == "setup_team_room":
                 await run_setup_team_room(guild, ss, ctx, target_q)
             elif action == "post_announcement":
-                await run_post_announcement(guild, ss, ann_id)
+                await run_post_announcement(guild, ss, ctx, ann_id)
             elif action == "post_progress":
                 await run_post_progress(guild, ss, ctx)
             elif action == "distribute_cast_guide":
@@ -1216,7 +1451,8 @@ def main():
             elif action == "cleanup_debug":
                 await run_cleanup_debug(guild, ss, ctx, cleanup_scope)
             elif action == "cron_sync":
-                await run_collect_onboarding(guild, ss, ctx)
+                await run_collect_submissions(guild, ss, ctx)
+                await run_onboard_verified(guild, ss, ctx)
                 await run_sync_submissions(guild, ss, ctx)
         except Exception as e:
             exit_code = 1
