@@ -1,0 +1,69 @@
+name: Suzuri Automation
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "実行モード"
+        required: true
+        default: "setup_server"
+        type: choice
+        options:
+          - setup_server
+          - collect_onboarding
+          - setup_script_threads
+          - sync_submissions
+          - setup_team_room
+          - post_announcement
+          - post_progress
+          - distribute_cast_guide
+          - cleanup_debug
+      target_question:
+        description: "対象問番（1〜5 / ready / all）"
+        required: false
+        default: "ready"
+        type: string
+      announcement_id:
+        description: "全体お知らせID（ANN_01〜ANN_10）"
+        required: false
+        default: "ANN_01"
+        type: string
+      cleanup_scope:
+        description: "デバッグ削除範囲（dynamic_only / full_reset）"
+        required: false
+        default: "dynamic_only"
+        type: string
+
+  # 定時実行（毎日 12:00 / 21:00 JST に提出物と入室情報を自動同期）
+  schedule:
+    - cron: "0 3,12 * * *"
+
+jobs:
+  run-suzuri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Suzuri Bot
+        env:
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+          GAS_WEBAPP_URL: ${{ secrets.GAS_WEBAPP_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_TARGET_QUESTION: ${{ inputs.target_question }}
+          INPUT_ANNOUNCEMENT_ID: ${{ inputs.announcement_id }}
+          INPUT_CLEANUP_SCOPE: ${{ inputs.cleanup_scope }}
+        run: python suzuri.py
