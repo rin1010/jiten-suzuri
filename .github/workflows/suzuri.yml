@@ -10,7 +10,8 @@ on:
         type: choice
         options:
           - setup_server
-          - collect_onboarding
+          - collect_submissions
+          - onboard_verified
           - setup_script_threads
           - sync_submissions
           - setup_team_room
@@ -34,7 +35,7 @@ on:
         default: "dynamic_only"
         type: string
 
-  # 定時実行（毎日 12:00 / 21:00 JST に提出物と入室情報を自動同期）
+  # 定時実行（毎日 12:00 / 21:00 JST に提出回収・確認済メンバー反映・台本/音源同期を実行）
   schedule:
     - cron: "0 3,12 * * *"
 
