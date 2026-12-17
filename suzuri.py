@@ -35,7 +35,7 @@ ROLE_COLORS: Dict[str, int] = {
     "5問目": 0x8B5CF6,      # バイオレット
 }
 
-FULLWIDTH_INDENT_3 = "\u3000\u3000\u3000"  # 全角空白3つ（エディタ変換防止用）
+FULLWIDTH_INDENT_3 = "\u3000\u3000\u3000"  # 全角空白3つ
 
 LOG_CHANNEL_NAME = "スズリ管理ログ"
 CAT_INFO = "インフォメーション"
@@ -64,7 +64,7 @@ WEEKDAYS_JP = ["月", "火", "水", "木", "金", "土", "日"]
 
 
 # =============================================================================
-# Google Sheets ＆ 設定・マスタ読込ヘルパー
+# Google Sheets ＆ 月次一般化カレンダー計算ヘルパー
 # =============================================================================
 def get_gspread_client() -> Tuple[gspread.Client, Credentials]:
     raw_json = os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
@@ -92,6 +92,16 @@ def parse_jp_date(val: str) -> datetime.date:
     return datetime.date(2027, 3, 9)
 
 
+def add_months(year: int, month: int, delta: int) -> Tuple[int, int]:
+    total = (year * 12 + (month - 1)) + delta
+    return total // 12, (total % 12) + 1
+
+
+def end_of_month(year: int, month: int) -> datetime.date:
+    ny, nm = add_months(year, month, 1)
+    return datetime.date(ny, nm, 1) - datetime.timedelta(days=1)
+
+
 def fmt_md_w(dt: datetime.date) -> str:
     return f"{dt.month}月{dt.day}日（{WEEKDAYS_JP[dt.weekday()]}）"
 
@@ -105,7 +115,6 @@ def fmt_full_date(dt: datetime.date) -> str:
 
 
 def format_actors_credit(actors: List[str], empty_label: str = "（演者）") -> str:
-    """1人目はそのまま、2人目以降は改行＋全角空白3つ＋演者名で整形する"""
     clean = [a.strip() for a in actors if a and a.strip()]
     if not clean:
         return empty_label
@@ -122,9 +131,17 @@ def build_project_context(ss: gspread.Spreadsheet) -> dict:
 
     d_date = parse_jp_date(v(0, "2027/03/09"))
     edition = v(1, "1")
-    m1 = (d_date - datetime.timedelta(days=60)).month
-    m2 = (d_date - datetime.timedelta(days=30)).month
-    m3 = d_date.month
+
+    # M-2月（公募完了・メンバー確定・台本完成月）、M-1月（読み合わせ・音源制作月）、M月（開催月）
+    y_m2, m_m2 = add_months(d_date.year, d_date.month, -2)
+    y_m1, m_m1 = add_months(d_date.year, d_date.month, -1)
+
+    dt_writers_join = datetime.date(y_m2, m_m2, 10)  # M-2月 10日
+    dt_check = datetime.date(y_m2, m_m2, 15)         # M-2月 15日
+    dt_script_end = end_of_month(y_m2, m_m2)         # M-2月 末日
+    dt_prod_start = datetime.date(y_m1, m_m1, 1)     # M-1月 1日
+    dt_audio_end = end_of_month(y_m1, m_m1)          # M-1月 末日
+    dt_m0_start = datetime.date(d_date.year, d_date.month, 1)
 
     guild_str = v(10, "0")
     guild_id = int(guild_str) if guild_str.isdigit() else 0
@@ -146,18 +163,20 @@ def build_project_context(ss: gspread.Spreadsheet) -> dict:
         "replay_url": v(13, ""),
         "debug_allowed": v(18, "FALSE").upper() == "TRUE",
         "symbol": v(19, "▣") or "▣",
-        "d_writers_join": fmt_md_w(d_date - datetime.timedelta(days=56)),
-        "d_check": fmt_md_w(d_date - datetime.timedelta(days=49)),
-        "d_script_end": fmt_md_w(d_date - datetime.timedelta(days=35)),
+        "d_writers_join": fmt_md_w(dt_writers_join),
+        "d_check": fmt_md_w(dt_check),
+        "d_script_end": fmt_md_w(dt_script_end),
+        "d_prod_start": fmt_md_w(dt_prod_start),
         "d_flyer": fmt_md_w(d_date - datetime.timedelta(days=14)),
-        "d_audio_end": fmt_md_w(d_date - datetime.timedelta(days=9)),
+        "d_audio_end": fmt_md_w(dt_audio_end),
+        "d_m0_start": fmt_md_w(dt_m0_start),
         "d_ring": fmt_md_w(d_date - datetime.timedelta(days=7)),
         "d_event_full": fmt_full_date(d_date),
         "d_event_short": fmt_md_w(d_date),
         "d_cast_short": fmt_cast_date(d_date),
-        "phase1_months": f"{m1}月〜{m2}月" if m1 != m2 else f"{m1}月",
-        "phase2_months": f"{m2}月後半〜{m3}月" if m2 != m3 else f"{m2}月",
-        "event_month": f"{m3}月",
+        "m2_label": f"{m_m2}月",
+        "m1_label": f"{m_m1}月",
+        "event_month": f"{d_date.month}月",
     }
 
 
@@ -365,7 +384,7 @@ async def log_to_server(guild: discord.Guild, msg: str):
 
 
 # =============================================================================
-# 初期案内・個人部屋挨拶テキスト生成
+# 初期案内・個人部屋挨拶テキスト生成（月次一般化スケジュール対応）
 # =============================================================================
 def build_static_texts(ctx: dict, guild: discord.Guild) -> Dict[str, str]:
     tl = ctx["title_label"]
@@ -412,16 +431,16 @@ def build_static_texts(ctx: dict, guild: discord.Guild) -> Dict[str, str]:
         "制作スケジュール": (
             f"# {sym} 制作スケジュール\n\n"
             f"台本と編成が決まったチームから順次チーム部屋を公開し、台本師さん主導で制作を進めていただきます。制作期間中は #全体お知らせ にて進捗を共有します。\n\n"
-            f"## ■ {ctx['phase1_months']}：台本執筆・順次チーム公開\n"
-            f"- **{ctx['d_writers_join']}まで**：全5名の台本師確定・合流順に個人部屋および専用ドキュメントでの執筆開始\n"
-            f"- **{ctx['d_check']}**：作品タイトル・構成・手配方針の確認\n"
-            f"- **台本完成次第（順次）**：演者・編集師の合流・確定した組から順次チーム部屋を公開し制作開始\n"
+            f"## ■ {ctx['m2_label']}：メンバー確定・台本完成（{ctx['d_writers_join']}〜{ctx['d_script_end']}）\n"
+            f"- **{ctx['d_writers_join']}〜**：全5名の台本師確定・合流順に個人部屋および専用ドキュメントでの執筆開始\n"
+            f"- **{ctx['d_check']}目安**：作品タイトル・構成・手配方針の確認\n"
+            f"- **{ctx['m2_label']}中（順次）**：演者・編集師の確定・台本と編成が揃った組から順次チーム部屋を公開\n"
             f"- **{ctx['d_script_end']}**：**【最終締切】完成台本・作品情報の提出**（{FORUM_SCRIPT} の担当スレッドへ提出／全チーム部屋公開完了）\n\n"
-            f"## ■ {ctx['phase2_months']}：収録・編集・完パケ提出\n"
-            f"- **チーム部屋公開後〜**：台本師主導での顔合わせ・読み合わせ・音声収録・仮組確認\n"
+            f"## ■ {ctx['m1_label']}：読み合わせ・音源制作（{ctx['d_prod_start']}〜{ctx['d_audio_end']}）\n"
+            f"- **{ctx['d_prod_start']}〜**：各チーム（台本師主導）での読み合わせ・音声収録・仮組確認・編集\n"
+            f"- **{ctx['d_flyer']}〜**：#背景・フライヤー 公開（外部情報解禁）・生徒役ゲスト紹介\n"
             f"- **{ctx['d_audio_end']}**：**【最終締切】完成音源の提出**（{FORUM_AUDIO} の担当スレッドへ提出）\n\n"
-            f"## ■ {ctx['event_month']}：情報解禁・本番生放送\n"
-            f"- **{ctx['d_flyer']}〜**：#背景・フライヤー 公開・生徒役ゲスト紹介\n"
+            f"## ■ {ctx['event_month']}：直前準備・本番生放送（{ctx['d_m0_start']}〜{ctx['d_event_short']}）\n"
             f"- **{ctx['d_ring']}**：#アイコンリング 配布・#当日のタイムテーブル 案内\n"
             f"- **{ctx['d_event_short']} {ctx['event_time']}**：**『{tl}』本番生放送**\n"
             f"  ※本番終了後、各チームカテゴリーに「cast投稿コピペ用」チャンネルが公開され、各自のアカウントでのCAST投稿が可能になります。"
@@ -650,7 +669,7 @@ async def run_setup_server(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: d
             copy_template=audio_copy_tmpl, update_existing_initial=True
         )
 
-    await log_to_server(guild, f"{sym} `setup_server` 完了：固定15ch・ロール色分け・提出スレッドを整備しました。")
+    await log_to_server(guild, f"{sym} `setup_server` 完了：月次一般化スケジュール・固定15ch・提出スレッドを整備しました。")
 
 
 # =============================================================================
@@ -1052,7 +1071,7 @@ async def run_sync_submissions(guild: discord.Guild, ss: gspread.Spreadsheet, ct
 
 
 # =============================================================================
-# モード5: setup_team_room（2人目以降の演者名を全角空白3つで整列）
+# モード5: setup_team_room
 # =============================================================================
 async def update_team_roster_channel(guild: discord.Guild, work_rows: List[List[str]], prog_rows: List[List[str]], ctx: dict):
     ch = discord.utils.get(guild.text_channels, name="チーム編成一覧")
@@ -1223,7 +1242,7 @@ async def run_setup_team_room(guild: discord.Guild, ss: gspread.Spreadsheet, ctx
             f"完成音源（4〜6分目安）の最終提出締切は **{ctx['d_audio_end']}** です。素敵な作品になるよう、楽しく進めていきましょう！",
             guild, local_category=t_cat
         )
-        await ensure_text_channel(guild, "打ち合わせ", category=t_cat, initial_text=meet_msg)
+        await ensure_text_channel(guild, "打ち合わせ", category=t_cat, initial_text=meet_msg, update_existing_initial=True)
 
         for old_th in await get_all_threads(f_share):
             if old_th.name.startswith("収録・仮組共有"):
@@ -1327,9 +1346,9 @@ async def run_post_progress(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: 
     elif teams_pub == 5 and audios_done > 0:
         step, bar, label = 3, "[■■■□□]", "音声収録〜編集・仮組確認フェーズ"
     elif scripts_done == 5 and teams_pub == 5:
-        step, bar, label = 2, "[■■□□□]", "全台本FIX・各チーム読み合わせ＆収録フェーズ"
+        step, bar, label = 2, "[■■□□□]", "全台本完成・読み合わせ＆音源制作フェーズ"
     else:
-        step, bar, label = 1, "[■□□□□]", "台本執筆＆順次チーム公開フェーズ"
+        step, bar, label = 1, "[■□□□□]", "メンバー確定・台本執筆＆順次チーム公開フェーズ"
 
     raw_msg = (
         f"## {sym} 『{ctx['title_label']}』現在の制作進捗\n"
@@ -1345,7 +1364,7 @@ async def run_post_progress(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: 
 
 
 # =============================================================================
-# モード8: distribute_cast_guide（\u3000×3 固定 ＆ 送信済みメッセージの上書き更新対応）
+# モード8: distribute_cast_guide
 # =============================================================================
 def download_thumbnail(url_or_id: str, creds: Credentials) -> Optional[Tuple[bytes, str]]:
     val = str(url_or_id).strip()
