@@ -10,12 +10,12 @@ on:
         type: choice
         options:
           - setup_server
+          - sync_hq_texts
           - collect_submissions
           - onboard_verified
           - setup_script_threads
           - sync_submissions
           - setup_team_room
-          - post_announcement
           - post_progress
           - distribute_cast_guide
           - cleanup_debug
@@ -23,11 +23,6 @@ on:
         description: "対象問番（1〜5 / ready / all）"
         required: false
         default: "ready"
-        type: string
-      announcement_id:
-        description: "全体お知らせID（ANN_01〜ANN_10）"
-        required: false
-        default: "ANN_01"
         type: string
       cleanup_scope:
         description: "デバッグ削除範囲（dynamic_only / full_reset）"
@@ -65,6 +60,5 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_ACTION: ${{ inputs.action }}
           INPUT_TARGET_QUESTION: ${{ inputs.target_question }}
-          INPUT_ANNOUNCEMENT_ID: ${{ inputs.announcement_id }}
           INPUT_CLEANUP_SCOPE: ${{ inputs.cleanup_scope }}
         run: python suzuri.py
