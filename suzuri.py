@@ -595,7 +595,7 @@ async def ensure_hq_workspace(
         print(f"Webhook自動作成スキップ（Botに『ウェブフックの管理』権限があるか確認してください）: {e}")
 
     s_master = ss.worksheet("設定・マスタ")
-    s_master.update(range_name="B24:B25", values=[[str(ops_ch.id), webhook_url]])
+    s_master.update(range_name="B24:B25", values=[[str(ops_ch.id)], [webhook_url]])
 
     return {
         "category": hq_cat,
