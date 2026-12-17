@@ -35,6 +35,8 @@ ROLE_COLORS: Dict[str, int] = {
     "5問目": 0x8B5CF6,      # バイオレット
 }
 
+FULLWIDTH_INDENT_3 = "\u3000\u3000\u3000"  # 全角空白3つ（エディタ変換防止用）
+
 LOG_CHANNEL_NAME = "スズリ管理ログ"
 CAT_INFO = "インフォメーション"
 CAT_COMM = "コミュニケーション"
@@ -100,6 +102,15 @@ def fmt_cast_date(dt: datetime.date) -> str:
 
 def fmt_full_date(dt: datetime.date) -> str:
     return f"{dt.year}年{dt.month}月{dt.day}日（{WEEKDAYS_JP[dt.weekday()]}）"
+
+
+def format_actors_credit(actors: List[str], empty_label: str = "（演者）") -> str:
+    """1人目はそのまま、2人目以降は改行＋全角空白3つ＋演者名で整形する"""
+    clean = [a.strip() for a in actors if a and a.strip()]
+    if not clean:
+        return empty_label
+    lines = [clean[0]] + [f"{FULLWIDTH_INDENT_3}{a}" for a in clean[1:]]
+    return "\n".join(lines)
 
 
 def build_project_context(ss: gspread.Spreadsheet) -> dict:
@@ -221,7 +232,6 @@ async def ensure_role(guild: discord.Guild, name: str, hoist: bool = False) -> d
         edit_kwargs = {}
         if role.hoist != hoist:
             edit_kwargs["hoist"] = hoist
-        # 色未設定（デフォルトのグレー）の場合は指定カラーを自動反映
         if color_val is not None and role.colour == discord.Colour.default():
             edit_kwargs["colour"] = target_colour
         if edit_kwargs:
@@ -1042,7 +1052,7 @@ async def run_sync_submissions(guild: discord.Guild, ss: gspread.Spreadsheet, ct
 
 
 # =============================================================================
-# モード5: setup_team_room（収録音源提出 ＆ 仮組音源共有 の2スレッド分割対応）
+# モード5: setup_team_room（2人目以降の演者名を全角空白3つで整列）
 # =============================================================================
 async def update_team_roster_channel(guild: discord.Guild, work_rows: List[List[str]], prog_rows: List[List[str]], ctx: dict):
     ch = discord.utils.get(guild.text_channels, name="チーム編成一覧")
@@ -1057,9 +1067,10 @@ async def update_team_roster_channel(guild: discord.Guild, work_rows: List[List[
             continue
         title = w[8].strip() or "（タイトル未定）"
         writer = w[2].strip() or "―"
-        actors = " ／ ".join([w[idx].strip() for idx in (3, 4, 5, 6) if w[idx].strip()]) or "―"
+        actors_list = [w[idx].strip() for idx in (3, 4, 5, 6) if w[idx].strip()]
+        actors_block = format_actors_credit(actors_list, empty_label="―")
         editor = w[7].strip() or "―"
-        lines.append(f"## 【{q_no}問目】『{title}』\n- 台本：{writer}\n- 演者：{actors}\n- 編集：{editor}\n")
+        lines.append(f"## 【{q_no}問目】『{title}』\n台本：{writer}\n演者：{actors_block}\n編集：{editor}\n")
 
     content = "\n".join(lines)
     edited = False
@@ -1181,9 +1192,9 @@ async def run_setup_team_room(guild: discord.Guild, ss: gspread.Spreadsheet, ctx
         if vc is None:
             vc = await guild.create_voice_channel(name="読み合わせ", category=t_cat)
 
-        actor_names_str = " ／ ".join(actor_names) or "（未定）"
+        actors_block = format_actors_credit(actor_names, empty_label="（未定）")
         writer_mention = f"<@{writer_id}>" if writer_id else f"**{writer_name}**"
-        actor_mentions = " ".join([f"<@{aid}>" for aid in actor_ids if aid]) or actor_names_str
+        actor_mentions = " ".join([f"<@{aid}>" for aid in actor_ids if aid]) or " ／ ".join(actor_names) or "（未定）"
         editor_mention = f"<@{editor_id}>" if editor_id else (editor_name or "（未定）")
 
         audio_th = next((t for t in audio_threads if t.name.startswith(f"【{q_no}問目】")), None)
@@ -1193,16 +1204,16 @@ async def run_setup_team_room(guild: discord.Guild, ss: gspread.Spreadsheet, ctx
             f"{team_role.mention}\n"
             f"{sym} 【{q_no}問目】『{title or '（タイトル未定）'}』のチーム部屋を公開しました！\n"
             f"本作の台本および作品情報は以下の通りです（基本ルールは #企画概要・ルール をご参照ください）。\n\n"
-            f"- **作品タイトル**：{title or '（未定）'}\n"
-            f"- **台本師**：{writer_name}\n"
-            f"- **演者**：{actor_names_str}\n"
-            f"- **編集師**：{editor_name or '（未定）'}\n"
-            f"- **想定上演尺**：約{est_min}分\n"
-            f"- **台本Googleドキュメント**：{doc_url or '（後ほど共有）'}\n\n"
+            f"作品タイトル：{title or '（未定）'}\n"
+            f"台本：{writer_name}\n"
+            f"演者：{actors_block}\n"
+            f"編集：{editor_name or '（未定）'}\n"
+            f"想定上演尺：約{est_min}分\n"
+            f"台本Googleドキュメント：{doc_url or '（後ほど共有）'}\n\n"
             f"（※作品タイトルおよび内容は、公式の情報解禁および本番上演まで外部へ口外しないようお願いいたします）",
             guild, local_category=t_cat
         )
-        await ensure_text_channel(guild, "台本置き場", category=t_cat, initial_text=script_msg)
+        await ensure_text_channel(guild, "台本置き場", category=t_cat, initial_text=script_msg, update_existing_initial=True)
 
         meet_msg = linkify_discord_channels(
             f"{team_role.mention}\n"
@@ -1214,7 +1225,6 @@ async def run_setup_team_room(guild: discord.Guild, ss: gspread.Spreadsheet, ctx
         )
         await ensure_text_channel(guild, "打ち合わせ", category=t_cat, initial_text=meet_msg)
 
-        # 旧合体スレッド（Bot初期投稿のみの状態）があればクリーンアップ
         for old_th in await get_all_threads(f_share):
             if old_th.name.startswith("収録・仮組共有"):
                 has_user_msg = False
@@ -1228,7 +1238,6 @@ async def run_setup_team_room(guild: discord.Guild, ss: gspread.Spreadsheet, ctx
                     except Exception:
                         pass
 
-        # --- スレッド①：仮組音源共有（ファイル名：辞典声劇1_〇問目_仮組.mp3） ---
         mix_filename = f"{tl}_{q_no}問目_仮組.mp3"
         mix_intro = linkify_discord_channels(
             f"編集師：{editor_mention}\n"
@@ -1254,7 +1263,6 @@ async def run_setup_team_room(guild: discord.Guild, ss: gspread.Spreadsheet, ctx
             copy_template=mix_copy_tmpl, update_existing_initial=True
         )
 
-        # --- スレッド②：収録音源提出（ファイル名：辞典声劇1_〇問目_名前.wav） ---
         rec_filename = f"{tl}_{q_no}問目_名前.wav"
         rec_intro = linkify_discord_channels(
             f"演者：{actor_mentions}\n"
@@ -1337,7 +1345,7 @@ async def run_post_progress(guild: discord.Guild, ss: gspread.Spreadsheet, ctx: 
 
 
 # =============================================================================
-# モード8: distribute_cast_guide
+# モード8: distribute_cast_guide（\u3000×3 固定 ＆ 送信済みメッセージの上書き更新対応）
 # =============================================================================
 def download_thumbnail(url_or_id: str, creds: Credentials) -> Optional[Tuple[bytes, str]]:
     val = str(url_or_id).strip()
@@ -1398,12 +1406,6 @@ async def run_distribute_cast_guide(
 
         await cast_ch.set_permissions(team_role, view_channel=True, send_messages=False, read_message_history=True)
 
-        already_sent = False
-        async for _ in cast_ch.history(limit=1):
-            already_sent = True
-        if already_sent:
-            continue
-
         writer = w[2].strip() or "（台本師）"
         actors = [w[idx].strip() for idx in (3, 4, 5, 6) if w[idx].strip()]
         editor = w[7].strip() or "（編集師）"
@@ -1411,10 +1413,7 @@ async def run_distribute_cast_guide(
         thumb_ref = w[14].strip()
         wl, wr = ctx["wrap_l"], ctx["wrap_r"]
 
-        actors_block = actors[0] if actors else "（演者）"
-        if len(actors) > 1:
-            actors_block += "\n" + "\n".join(f"   {a}" for a in actors[1:])
-
+        actors_block = format_actors_credit(actors, empty_label="（演者）")
         hashtag_line = f"{ctx['common_hashtag']} #声劇".strip() if ctx["common_hashtag"] else "#声劇"
         comment_text = (
             f"{wl} {title} {wr}\n"
@@ -1439,19 +1438,39 @@ async def run_distribute_cast_guide(
             "📌 【サムネイル】",
         ]
 
-        for m_text in messages_1_to_9:
-            await cast_ch.send(m_text)
-            await asyncio.sleep(0.35)
+        existing_bot_msgs = []
+        async for m in cast_ch.history(limit=20, oldest_first=True):
+            if m.author == guild.me:
+                existing_bot_msgs.append(m)
 
-        thumb_data = download_thumbnail(thumb_ref, creds)
-        if thumb_data:
-            img_bytes, fname = thumb_data
-            await cast_ch.send(file=discord.File(io.BytesIO(img_bytes), filename=fname))
+        if len(existing_bot_msgs) >= 9:
+            for idx_m, m_text in enumerate(messages_1_to_9):
+                if existing_bot_msgs[idx_m].content != m_text:
+                    await existing_bot_msgs[idx_m].edit(content=m_text)
+            if len(existing_bot_msgs) == 9 and thumb_ref:
+                thumb_data = download_thumbnail(thumb_ref, creds)
+                if thumb_data:
+                    img_bytes, fname = thumb_data
+                    await cast_ch.send(file=discord.File(io.BytesIO(img_bytes), filename=fname))
+        else:
+            for m in existing_bot_msgs:
+                try:
+                    await m.delete()
+                except Exception:
+                    pass
+            for m_text in messages_1_to_9:
+                await cast_ch.send(m_text)
+                await asyncio.sleep(0.35)
+
+            thumb_data = download_thumbnail(thumb_ref, creds)
+            if thumb_data:
+                img_bytes, fname = thumb_data
+                await cast_ch.send(file=discord.File(io.BytesIO(img_bytes), filename=fname))
 
         s_prog.update_cell(row_num, 16, "解禁済")
         sent_teams.append(f"【{q_no}問目】")
 
-    await log_to_server(guild, f"{sym} `distribute_cast_guide` 完了：解禁＆10通分割送信 → {'、'.join(sent_teams) or '対象なし'}")
+    await log_to_server(guild, f"{sym} `distribute_cast_guide` 完了：解禁・更新 → {'、'.join(sent_teams) or '対象なし'}")
 
 
 # =============================================================================
