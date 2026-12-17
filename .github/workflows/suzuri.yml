@@ -53,12 +53,12 @@ jobs:
 
       - name: Run Suzuri Bot
         env:
-          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
-          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
-          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
-          GAS_WEBAPP_URL: ${{ secrets.GAS_WEBAPP_URL }}
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_ACTION: ${{ inputs.action }}
-          INPUT_TARGET_QUESTION: ${{ inputs.target_question }}
-          INPUT_CLEANUP_SCOPE: ${{ inputs.cleanup_scope }}
+          DISCORD_BOT_TOKEN: \${{ secrets.DISCORD_BOT_TOKEN }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: \${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          SPREADSHEET_ID: \${{ secrets.SPREADSHEET_ID }}
+          GAS_WEBAPP_URL: \${{ secrets.GAS_WEBAPP_URL }}
+          EVENT_NAME: \${{ github.event_name }}
+          INPUT_ACTION: \${{ inputs.action }}
+          INPUT_TARGET_QUESTION: \${{ inputs.target_question }}
+          INPUT_CLEANUP_SCOPE: \${{ inputs.cleanup_scope }}
         run: python suzuri.py
