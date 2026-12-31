@@ -35,7 +35,7 @@ on:
     - cron: "0 3,12 * * *"
 
 concurrency:
-  group: suzuri-bot-${{ secrets.SPREADSHEET_ID }}
+  group: suzuri-automation
   cancel-in-progress: false
 
 jobs:
