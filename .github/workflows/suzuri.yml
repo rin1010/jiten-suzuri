@@ -20,7 +20,7 @@ on:
           - distribute_cast_guide
           - cleanup_debug
       target_question:
-        description: "対象問番（1〜5 / ready / all）"
+        description: "対象問番（1〜20 / ready / all）"
         required: false
         default: "ready"
         type: string
@@ -31,7 +31,12 @@ on:
         type: string
 
   schedule:
+    # 毎日 12:00 JST (03:00 UTC) / 21:00 JST (12:00 UTC) に定時回収・反映・提出同期
     - cron: "0 3,12 * * *"
+
+concurrency:
+  group: suzuri-bot-${{ secrets.SPREADSHEET_ID }}
+  cancel-in-progress: false
 
 jobs:
   run-suzuri:
@@ -45,6 +50,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
 
       - name: Install dependencies
         run: pip install -r requirements.txt
